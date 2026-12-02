@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FabLab Hub – Smart Fab Lab Management System</title>
+  <link rel="stylesheet" href="styles.css">
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Supabase JavaScript v2 CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body>
+
+  <!-- Clean Single Role Login Screen Overlay -->
+  <div class="login-screen-overlay" id="login-overlay">
+    <div class="login-card">
+      <div class="login-header">
+        <div class="login-logo">F</div>
+        <h1 id="auth-title">FabLab Hub</h1>
+        <p id="auth-subtitle">Smart Fab Lab Management System</p>
+      </div>
+
+      <!-- Inline Auth Alert Banner -->
+      <div id="auth-alert" style="display: none; padding: 10px 14px; border-radius: var(--border-radius-sm); font-size: 13px; margin-bottom: 16px;"></div>
+
+      <form id="login-form" onsubmit="handleLoginSubmit(event)">
+        <!-- Student Full Name (Only visible during Sign-Up) -->
+        <div class="form-group" id="signup-name-group" style="display: none;">
+          <label class="form-label">Full Name</label>
+          <input type="text" class="form-control" id="signup-name" placeholder="Enter your full name">
+        </div>
+
+        <div class="form-group" id="login-email-group">
+          <label class="form-label" id="login-email-label">Email Address</label>
+          <input type="email" class="form-control" id="login-email" placeholder="student@univ.edu" required autocomplete="email">
+        </div>
+
+        <div class="form-group" id="login-password-group">
+          <label class="form-label">Password</label>
+          <input type="password" class="form-control" id="login-password" placeholder="••••••••" required autocomplete="current-password">
+          <!-- Requirement 1: Visible "Forgot Password?" link below the password field on the login screen -->
+          <div style="text-align: right; margin-top: 6px;" id="forgot-password-link-container">
+            <a href="javascript:void(0)" onclick="openForgotPasswordMode()" id="forgot-password-link" style="color: var(--primary); font-size: 12px; font-weight: 500; text-decoration: none;">Forgot Password?</a>
+          </div>
+        </div>
+
+        <!-- Password Reset Group (Only visible during Password Reset Mode) -->
+        <div id="reset-password-group" style="display: none;">
+          <div class="form-group">
+            <label class="form-label">New Password</label>
+            <input type="password" class="form-control" id="reset-new-password" placeholder="Minimum 6 characters" autocomplete="new-password">
+          </div>
+          <div class="form-group">
+            <label class="form-label">Confirm New Password</label>
+            <input type="password" class="form-control" id="reset-confirm-password" placeholder="Re-enter new password" autocomplete="new-password">
+          </div>
+        </div>
+
+        <!-- Role Selection (Appears ONLY ONCE) -->
+        <div id="role-selection-group">
+          <label class="form-label" style="margin-bottom: 8px;">Role Selection</label>
+          <div class="role-selector-single">
+            <label class="role-radio-card selected" id="role-card-student" onclick="selectLoginRole('student')">
+              <input type="radio" name="loginRole" value="student" checked>
+              <i data-lucide="graduation-cap"></i>
+              <span>Student</span>
+            </label>
+
+            <label class="role-radio-card" id="role-card-faculty" onclick="selectLoginRole('faculty')">
+              <input type="radio" name="loginRole" value="faculty">
+              <i data-lucide="award"></i>
+              <span>Faculty</span>
+            </label>
+
+            <label class="role-radio-card" id="role-card-staff" onclick="selectLoginRole('staff')">
+              <input type="radio" name="loginRole" value="staff">
+              <i data-lucide="wrench"></i>
+              <span>Staff</span>
+            </label>
+
+            <label class="role-radio-card" id="role-card-admin" onclick="selectLoginRole('admin')">
+              <input type="radio" name="loginRole" value="admin">
+              <i data-lucide="shield-check"></i>
+              <span>Admin</span>
+            </label>
+          </div>
+          <div id="role-approval-hint" style="display: none; font-size: 11.5px; color: var(--secondary); margin-top: -16px; margin-bottom: 18px; line-height: 1.4; padding: 6px 10px; background: rgba(245, 158, 11, 0.08); border-radius: var(--border-radius-sm); border: 1px dashed rgba(245, 158, 11, 0.3);">
+            <i data-lucide="info" style="width: 14px; height: 14px; vertical-align: middle; margin-right: 4px;"></i>
+            <span id="role-approval-hint-text">Faculty and Staff signups require Administrator approval before elevated access is granted.</span>
+          </div>
+        </div>
+
+        <button type="submit" id="auth-submit-btn" class="btn btn-primary" style="width: 100%; justify-content: center; padding: 12px;">
+          <i data-lucide="log-in" id="auth-submit-icon"></i> <span id="auth-submit-text">Login</span>
+        </button>
+
+        <!-- Toggle between Login, Sign Up, and Forgot Password -->
+        <div style="text-align: center; margin-top: 18px; font-size: 13px; color: var(--text-muted);" id="auth-toggle-container">
+          <span id="auth-toggle-prompt">Don't have a student account?</span>
+          <a href="javascript:void(0)" onclick="toggleAuthMode()" id="auth-toggle-link" style="color: var(--primary); font-weight: 600; text-decoration: none; margin-left: 4px;">Sign Up</a>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="app-container" id="app">
+    <!-- Sidebar Navigation -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-icon">F</div>
+        <div class="brand-text">
+          <h1>FabLab Hub</h1>
+          <p>Smart Management Portal</p>
+        </div>
+      </div>
+
+      <nav class="sidebar-menu" id="sidebar-menu">
+        <!-- Dynamically rendered based on active View & Role -->
+      </nav>
+
+      <div class="sidebar-user" id="sidebar-user-section" onclick="openProfileModal()" title="View Profile">
+        <div class="user-avatar" id="user-avatar-initials">AR</div>
+        <div class="user-info">
+          <div class="user-name" id="user-display-name">Alex Rivera</div>
+          <span class="user-role-badge" id="user-display-role">Student</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <div class="main-wrapper">
+      <!-- Top App Bar Navbar -->
+      <header class="top-navbar">
+        <div class="nav-left">
+          <h2 class="page-title" id="page-title">Overview</h2>
+          
+          <div class="search-bar-header">
+            <i data-lucide="search" class="search-icon-svg"></i>
+            <input type="text" id="global-search-input" placeholder="Search machines, materials, bookings..." onkeyup="handleGlobalSearch(event)">
+          </div>
+        </div>
+
+        <div class="nav-right">
+          <!-- Active User Profile Badge -->
+          <div class="user-profile-badge" onclick="openProfileModal()">
+            <i data-lucide="user" style="width: 16px; height: 16px; color: var(--primary);"></i>
+            <span id="nav-user-name">Alex Rivera</span>
+          </div>
+
+          <!-- Messages / Notifications -->
+          <button class="icon-btn" onclick="toggleNotifications()" title="Messages & Alerts">
+            <i data-lucide="bell"></i>
+            <div class="notification-dot" id="notif-dot"></div>
+          </button>
+
+          <!-- Logout Button -->
+          <button class="btn btn-outline btn-sm" onclick="handleLogout()" title="Logout from portal">
+            <i data-lucide="log-out"></i> Logout
+          </button>
+        </div>
+      </header>
+
+      <!-- Main Dynamic Content Body -->
+      <main class="content-body" id="content-body">
+        <!-- Dynamic Views rendered via app.js -->
+      </main>
+    </div>
+  </div>
+
+  <!-- Messages / Notification Drawer Overlay -->
+  <div class="modal-overlay" id="notif-modal">
+    <div class="modal-content" style="max-width: 480px;">
+      <div class="card-header">
+        <h3 class="card-title"><i data-lucide="bell" style="color: var(--primary);"></i> Messages & Alerts</h3>
+        <button class="btn btn-outline btn-sm" onclick="toggleNotifications()"><i data-lucide="x"></i></button>
+      </div>
+      <div id="notif-list-body" style="display: flex; flex-direction: column; gap: 12px;">
+        <!-- Dynamically rendered notifications -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Booking Wizard Modal -->
+  <div class="modal-overlay" id="booking-modal">
+    <div class="modal-content" style="max-width: 800px;">
+      <div class="card-header">
+        <h3 class="card-title"><i data-lucide="calendar" style="color: var(--primary);"></i> FabLab Machine Booking Wizard</h3>
+        <button class="btn btn-outline btn-sm" onclick="closeBookingModal()"><i data-lucide="x"></i></button>
+      </div>
+
+      <!-- Stepper Header -->
+      <div class="stepper-container" id="booking-stepper">
+        <div class="step-item active" id="step-node-1">
+          <div class="step-circle">1</div>
+          <span class="step-label">Machine</span>
+        </div>
+        <div class="step-item" id="step-node-2">
+          <div class="step-circle">2</div>
+          <span class="step-label">Material</span>
+        </div>
+        <div class="step-item" id="step-node-3">
+          <div class="step-circle">3</div>
+          <span class="step-label">Student Info</span>
+        </div>
+        <div class="step-item" id="step-node-4">
+          <div class="step-circle">4</div>
+          <span class="step-label">Time Slot</span>
+        </div>
+        <div class="step-item" id="step-node-5">
+          <div class="step-circle">5</div>
+          <span class="step-label">Summary</span>
+        </div>
+      </div>
+
+      <!-- Step Content Area -->
+      <div id="wizard-step-content">
+        <!-- Rendered by JS based on currentStep -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Machine Detail Modal -->
+  <div class="modal-overlay" id="machine-detail-modal">
+    <div class="modal-content" style="max-width: 750px;">
+      <div class="card-header">
+        <h3 class="card-title" id="machine-modal-title">Machine Specification</h3>
+        <button class="btn btn-outline btn-sm" onclick="closeMachineModal()"><i data-lucide="x"></i></button>
+      </div>
+      <div id="machine-modal-body">
+        <!-- Dynamically injected machine specs -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Booking Token Modal Pass -->
+  <div class="modal-overlay" id="token-modal">
+    <div class="modal-content" style="max-width: 540px; background: transparent; padding: 0; border: none;">
+      <div class="token-card" id="token-card-body">
+        <!-- Dynamically injected Token Details -->
+      </div>
+    </div>
+  </div>
+
+  <!-- User Profile & Account Settings Modal -->
+  <div class="modal-overlay" id="profile-modal">
+    <div class="modal-content" style="max-width: 520px;">
+      <div class="card-header">
+        <h3 class="card-title"><i data-lucide="user-check" style="color: var(--primary);"></i> User Profile & Account Settings</h3>
+        <button class="btn btn-outline btn-sm" onclick="closeProfileModal()"><i data-lucide="x"></i></button>
+      </div>
+
+      <div class="profile-tabs">
+        <button class="profile-tab-btn active" id="tab-btn-view" onclick="switchProfileTab('view')">View Profile</button>
+        <button class="profile-tab-btn" id="tab-btn-edit" onclick="switchProfileTab('edit')">Edit Profile</button>
+        <button class="profile-tab-btn" id="tab-btn-password" onclick="switchProfileTab('password')">Change Password</button>
+      </div>
+
+      <div id="profile-tab-content">
+        <!-- Injected via app.js -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <!-- Supabase Client Configuration & Safe Connection Test -->
+  <script src="supabase-client.js"></script>
+  <!-- App Script -->
+  <script src="app.js"></script>
+</body>
+</html>
