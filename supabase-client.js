@@ -19,8 +19,23 @@ const SUPABASE_CONFIG = {
   anonKey: 'sb_publishable_w8ig2OT7f60fAYBPC31uhg_pItu8M0R'
 };
 
-// Global Supabase client instance reference
+// Global Supabase client instance reference & early recovery detection flag
 window.supabaseClient = null;
+window.__fablabRecoveryDetected = false;
+window.__fablabClientAuthHooked = false;
+
+// Capture URL recovery indicators BEFORE createClient() parses/strips window.location.hash
+(function captureInitialRecoveryState() {
+  try {
+    const hash = window.location.hash || '';
+    const search = window.location.search || '';
+    if (hash.includes('type=recovery') || search.includes('type=recovery')) {
+      window.__fablabRecoveryDetected = true;
+    }
+  } catch (err) {
+    // Ignore restricted window.location access
+  }
+})();
 
 // Helper to sanitize base URL
 function getCleanSupabaseUrl() {
@@ -55,6 +70,25 @@ function initSupabaseClient() {
       const cleanUrl = getCleanSupabaseUrl();
       window.supabaseClient = window.supabase.createClient(cleanUrl, SUPABASE_CONFIG.anonKey.trim());
       console.log('✅ [FabLab Hub] Supabase client initialized successfully (' + cleanUrl + ').');
+
+      // Subscribe immediately before DOMContentLoaded so PASSWORD_RECOVERY is never missed
+      if (!window.__fablabClientAuthHooked && window.supabaseClient?.auth?.onAuthStateChange) {
+        window.__fablabClientAuthHooked = true;
+        window.supabaseClient.auth.onAuthStateChange((event) => {
+          if (event === 'PASSWORD_RECOVERY') {
+            window.__fablabRecoveryDetected = true;
+            if (typeof window.openPasswordResetMode === 'function') {
+              window.openPasswordResetMode();
+              if (typeof window.showAuthAlert === 'function') {
+                window.showAuthAlert('Password recovery session verified. Please enter and confirm your new password below.', 'info');
+              }
+            }
+          } else if (event === 'SIGNED_OUT') {
+            window.__fablabRecoveryDetected = false;
+          }
+        });
+      }
+
       return window.supabaseClient;
     } catch (err) {
       console.error('❌ [FabLab Hub] Error initializing Supabase client:', err.message);

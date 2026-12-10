@@ -10,11 +10,32 @@ ALTER TABLE IF EXISTS public.profiles
   ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS approved_by UUID REFERENCES auth.users(id);
 
--- Ensure default values for existing rows
-UPDATE public.profiles 
-SET requested_role = COALESCE(requested_role, role, 'student'),
-    approval_status = COALESCE(approval_status, 'approved')
-WHERE approval_status IS NULL;
+-- Ensure safe role normalization and backfill while preserving existing Staff, Faculty & Admin accounts
+UPDATE public.profiles
+SET
+  role = CASE
+    WHEN pg_catalog.lower(pg_catalog.trim(pg_catalog.coalesce(role, 'student'))) IN ('student', 'faculty', 'staff', 'admin')
+    THEN pg_catalog.lower(pg_catalog.trim(pg_catalog.coalesce(role, 'student')))
+    ELSE 'student'
+  END,
+  requested_role = CASE
+    WHEN pg_catalog.lower(pg_catalog.trim(pg_catalog.coalesce(role, 'student'))) IN ('faculty', 'staff', 'admin')
+      AND (requested_role IS NULL OR pg_catalog.lower(pg_catalog.trim(requested_role)) = 'student')
+    THEN pg_catalog.lower(pg_catalog.trim(role))
+    WHEN pg_catalog.lower(pg_catalog.trim(pg_catalog.coalesce(requested_role, ''))) IN ('student', 'faculty', 'staff', 'admin')
+    THEN pg_catalog.lower(pg_catalog.trim(requested_role))
+    WHEN pg_catalog.lower(pg_catalog.trim(pg_catalog.coalesce(role, 'student'))) IN ('student', 'faculty', 'staff', 'admin')
+    THEN pg_catalog.lower(pg_catalog.trim(role))
+    ELSE 'student'
+  END,
+  approval_status = CASE
+    WHEN pg_catalog.lower(pg_catalog.trim(pg_catalog.coalesce(role, 'student'))) IN ('faculty', 'staff', 'admin')
+      AND pg_catalog.lower(pg_catalog.trim(pg_catalog.coalesce(approval_status, ''))) NOT IN ('approved', 'pending', 'rejected')
+    THEN 'approved'
+    WHEN pg_catalog.lower(pg_catalog.trim(pg_catalog.coalesce(approval_status, ''))) IN ('approved', 'pending', 'rejected')
+    THEN pg_catalog.lower(pg_catalog.trim(approval_status))
+    ELSE 'approved'
+  END;
 
 -- 2. Enforce valid roles and approval statuses with CHECK constraints
 ALTER TABLE IF EXISTS public.profiles 
@@ -287,7 +308,8 @@ WITH CHECK (
 CREATE POLICY "Users can update own profile"
 ON public.profiles FOR UPDATE
 TO authenticated
-USING (auth.uid() = id);
+USING (auth.uid() = id)
+WITH CHECK (auth.uid() = id);
 
 -- 8. Row Level Security Policies for public.bookings
 ALTER TABLE IF EXISTS public.bookings ENABLE ROW LEVEL SECURITY;
@@ -346,6 +368,25 @@ CREATE POLICY "Students can insert own material orders"
 ON public.material_orders FOR INSERT
 TO authenticated
 WITH CHECK (auth.uid() = student_id);
+
+-- 9b. Row Level Security Policies for public.material_order_items
+ALTER TABLE IF EXISTS public.material_order_items ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Students can view own order items" ON public.material_order_items;
+DROP POLICY IF EXISTS "Material order items view policy" ON public.material_order_items;
+
+-- Students view their own order items; Approved Staff and Admins view all order items
+CREATE POLICY "Material order items view policy"
+ON public.material_order_items FOR SELECT
+TO authenticated
+USING (
+  public.is_approved_staff_or_admin()
+  OR EXISTS (
+    SELECT 1 FROM public.material_orders mo
+    WHERE mo.id = material_order_items.order_id
+      AND mo.student_id = auth.uid()
+  )
+);
 
 -- 10. SECURE SERVER-SIDE RPCs (Hardened with SET search_path = '')
 
@@ -591,14 +632,49 @@ REVOKE EXECUTE ON FUNCTION public.staff_update_booking_status(BIGINT, TEXT) FROM
 GRANT EXECUTE ON FUNCTION public.staff_update_booking_status(BIGINT, TEXT) TO authenticated;
 
 -- ==============================================================================
--- SAFE FIRST ADMINISTRATOR BOOTSTRAP:
--- Run this single query in the Supabase SQL Editor with your desired admin email:
--- 
--- UPDATE public.profiles
--- SET role = 'admin',
---     requested_role = 'admin',
---     approval_status = 'approved',
---     approved_at = NOW(),
---     approved_by = id
--- WHERE id = (SELECT id FROM auth.users WHERE email = 'YOUR_ADMIN_EMAIL@example.com');
+-- SAFE FIRST ADMINISTRATOR BOOTSTRAP (Run separately in Supabase SQL Editor):
+-- Replace 'YOUR_ADMIN_EMAIL@example.com' with an existing auth.users email.
+-- Explicitly verifies the Auth user exists before promoting via UPSERT.
+--
+-- DO $$
+-- DECLARE
+--   v_admin_email TEXT := 'YOUR_ADMIN_EMAIL@example.com';
+--   v_admin_id UUID;
+--   v_full_name TEXT;
+-- BEGIN
+--   SELECT id, COALESCE(raw_user_meta_data->>'full_name', split_part(email, '@', 1))
+--   INTO v_admin_id, v_full_name
+--   FROM auth.users
+--   WHERE lower(email) = lower(trim(v_admin_email))
+--   LIMIT 1;
+--
+--   IF v_admin_id IS NULL THEN
+--     RAISE EXCEPTION 'Auth user not found for email: %. Create or sign up the account first.', v_admin_email;
+--   END IF;
+--
+--   INSERT INTO public.profiles (
+--     id,
+--     full_name,
+--     role,
+--     requested_role,
+--     approval_status,
+--     approved_at,
+--     approved_by
+--   )
+--   VALUES (
+--     v_admin_id,
+--     v_full_name,
+--     'admin',
+--     'admin',
+--     'approved',
+--     NOW(),
+--     v_admin_id
+--   )
+--   ON CONFLICT (id) DO UPDATE
+--   SET role = 'admin',
+--       requested_role = 'admin',
+--       approval_status = 'approved',
+--       approved_at = NOW(),
+--       approved_by = v_admin_id;
+-- END $$;
 -- ==============================================================================

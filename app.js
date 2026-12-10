@@ -10,6 +10,15 @@ const state = {
   currentRole: 'student', // 'student', 'faculty', 'staff'
   currentView: 'dashboard', // 'dashboard', 'machines', 'history', 'materials', 'repairs'
   selectedLoginRole: 'student',
+  searchQuery: '',
+  studentCategoryFilter: 'all',
+  historyStatusFilter: 'all',
+  materialsById: {},
+  studentSettings: {
+    requestUpdates: true,
+    approvalUpdates: true,
+    upcomingReminders: true
+  },
 
   // Profile Modal State
   activeProfileTab: 'view', // 'view', 'edit', 'password'
@@ -262,6 +271,85 @@ function formatINR(amount) {
   }).format(amount);
 }
 
+// Helper: Escape HTML to safely render user-supplied text
+function escapeHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Helper: Format Date in local YYYY-MM-DD
+function formatLocalDateYMD(dateObj) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+// Helper: Resolve ordered material name from materialsById or machine catalog
+function resolveOrderedMaterialName(machine, orderItem) {
+  if (orderItem && orderItem.material_id !== undefined && orderItem.material_id !== null) {
+    const byId = state.materialsById && state.materialsById[String(orderItem.material_id)];
+    if (byId && byId.name) return byId.name;
+    if (machine && Array.isArray(machine.materials)) {
+      const mMat = machine.materials.find(x => String(x.id) === String(orderItem.material_id));
+      if (mMat && mMat.name) return mMat.name;
+    }
+  }
+  return (machine && machine.materials && machine.materials[0]) ? machine.materials[0].name : 'Standard Material';
+}
+
+// Mobile Sidebar Drawer Toggle
+function toggleMobileSidebar(forceOpen) {
+  const sidebar = document.getElementById('sidebar');
+  const backdrop = document.getElementById('sidebar-backdrop');
+  if (!sidebar) return;
+  const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : !sidebar.classList.contains('open');
+  sidebar.classList.toggle('open', shouldOpen);
+  if (backdrop) backdrop.classList.toggle('active', shouldOpen);
+}
+
+function handleSidebarUserClick() {
+  if (state.currentRole === 'student') {
+    setView('profile');
+  } else {
+    openProfileModal();
+  }
+}
+
+function loadStudentSettings() {
+  document.body.classList.remove('student-compact');
+  if (!state.user?.uuid) return;
+  try {
+    const raw = localStorage.getItem(`fablab_student_settings_${state.user.uuid}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      const legacyDefault = parsed.bookingAlerts !== undefined ? Boolean(parsed.bookingAlerts) : true;
+      state.studentSettings = {
+        requestUpdates: parsed.requestUpdates !== undefined ? Boolean(parsed.requestUpdates) : legacyDefault,
+        approvalUpdates: parsed.approvalUpdates !== undefined ? Boolean(parsed.approvalUpdates) : legacyDefault,
+        upcomingReminders: parsed.upcomingReminders !== undefined ? Boolean(parsed.upcomingReminders) : legacyDefault
+      };
+    } else {
+      state.studentSettings = {
+        requestUpdates: true,
+        approvalUpdates: true,
+        upcomingReminders: true
+      };
+    }
+  } catch (e) {
+    state.studentSettings = {
+      requestUpdates: true,
+      approvalUpdates: true,
+      upcomingReminders: true
+    };
+  }
+}
+
 
 // ==============================================================================
 // Supabase Integration: Fetch Machines & Materials from Database
@@ -298,9 +386,10 @@ async function fetchSupabaseMachinesAndMaterials() {
     const materialsById = {};
     if (materialsRes.data && materialsRes.data.length > 0) {
       materialsRes.data.forEach(mat => {
-        materialsById[mat.id] = mat;
+        materialsById[String(mat.id)] = mat;
       });
     }
+    state.materialsById = materialsById;
 
     // Index machine_materials relations
     const materialsByMachineId = {};
@@ -310,7 +399,7 @@ async function fetchSupabaseMachinesAndMaterials() {
         if (!materialsByMachineId[mId]) {
           materialsByMachineId[mId] = [];
         }
-        const mat = materialsById[rel.material_id];
+        const mat = materialsById[String(rel.material_id)];
         if (mat) {
           materialsByMachineId[mId].push({
             id: mat.id,
@@ -548,6 +637,7 @@ function openForgotPasswordMode() {
 }
 
 function openPasswordResetMode() {
+  state.isLoggedIn = false;
   const overlay = document.getElementById('login-overlay');
   if (overlay) overlay.style.display = 'flex';
   setAuthMode('reset');
@@ -579,6 +669,7 @@ function showAuthAlert(message, type = 'error') {
   }
   alertBox.innerText = message;
 }
+window.showAuthAlert = showAuthAlert;
 
 function hideAuthAlert() {
   const alertBox = document.getElementById('auth-alert');
@@ -671,6 +762,11 @@ async function applyAuthenticatedUser(authUser) {
 
   state.currentRole = activeRole;
   state.currentView = 'dashboard';
+  state.searchQuery = '';
+  const searchInput = document.getElementById('global-search-input');
+  if (searchInput) searchInput.value = '';
+
+  document.body.setAttribute('data-role', activeRole);
 
   const userMeta = authUser.user_metadata || {};
   const studentName = profile?.full_name || userMeta.full_name || authUser.email.split('@')[0];
@@ -678,23 +774,32 @@ async function applyAuthenticatedUser(authUser) {
 
   state.user = {
     uuid: authUser.id,
-    id: authUser.id,
+    id: profile?.college_id || authUser.id,
+    collegeId: profile?.college_id || userMeta.college_id || '',
     email: authUser.email,
     name: studentName,
     role: activeRole,
     requestedRole: requestedRole,
     approvalStatus: approvalStatus,
-    dept: profile?.department || userMeta.department || (activeRole === 'faculty' ? 'Robotics & Automation Dept.' : (activeRole === 'staff' ? 'Lab Technical Staff' : (activeRole === 'admin' ? 'System Administration' : 'Student Member'))),
+    dept: profile?.department || userMeta.department || (activeRole === 'faculty' ? 'Robotics & Automation Dept.' : (activeRole === 'staff' ? 'Lab Technical Staff' : (activeRole === 'admin' ? 'System Administration' : 'Engineering'))),
+    course: userMeta.course || '',
     semester: userMeta.semester || (activeRole === 'student' ? 'Active Member' : 'Lab Staff'),
     phone: userMeta.phone || '',
+    avatarUrl: userMeta.avatar_url || '',
     avatar: initials,
     isBlockedForMissed: false,
     missedReason: ''
   };
 
+  if (activeRole === 'student') {
+    loadStudentSettings();
+  } else {
+    document.body.classList.remove('student-compact');
+  }
+
   // Sync wizard state so all subsequent booking draft steps use actual UUID
   state.wizard.studentName = state.user.name;
-  state.wizard.enrollmentNo = state.user.uuid;
+  state.wizard.enrollmentNo = state.user.collegeId || state.user.uuid;
   state.wizard.studentId = state.user.uuid;
   state.wizard.email = state.user.email;
   state.wizard.dept = state.user.dept;
@@ -708,14 +813,26 @@ async function applyAuthenticatedUser(authUser) {
   const overlay = document.getElementById('login-overlay');
   if (overlay) overlay.style.display = 'none';
 
-  // Update Navbar UI Elements
+  // Update Navbar & Sidebar UI Elements
   const navName = document.getElementById('nav-user-name');
   const displayName = document.getElementById('user-display-name');
   const displayRole = document.getElementById('user-display-role');
   const avatarInitials = document.getElementById('user-avatar-initials');
+  const sidebarSubtitle = document.getElementById('sidebar-subtitle');
 
   if (navName) navName.innerText = state.user.name;
   if (displayName) displayName.innerText = state.user.name;
+  if (sidebarSubtitle) {
+    if (activeRole === 'student') {
+      sidebarSubtitle.innerText = '';
+      sidebarSubtitle.style.display = 'none';
+    } else {
+      sidebarSubtitle.style.display = '';
+      sidebarSubtitle.innerText = activeRole === 'staff'
+        ? 'Industrial Control Panel'
+        : (activeRole === 'faculty' ? 'Academic Oversight' : 'Smart Management Portal');
+    }
+  }
   
   let roleBadgeLabel = activeRole.charAt(0).toUpperCase() + activeRole.slice(1);
   if (approvalStatus === 'pending') {
@@ -734,8 +851,8 @@ async function applyAuthenticatedUser(authUser) {
   renderSidebar();
   renderView();
 
-  // Fetch role-specific data
-  fetchSupabaseMachinesAndMaterials();
+  // Fetch role-specific data (ensure machines & materials resolve first)
+  await fetchSupabaseMachinesAndMaterials();
   if (activeRole === 'student') {
     fetchSupabaseStudentBookings();
   } else if (activeRole === 'staff') {
@@ -751,20 +868,55 @@ async function applyAuthenticatedUser(authUser) {
 // Backwards-compatible alias
 const applyAuthenticatedStudent = applyAuthenticatedUser;
 
+// Decode JWT payload safely to inspect Supabase amr claims (e.g., recovery vs password)
+function decodeJwtPayload(token) {
+  try {
+    if (!token || typeof token !== 'string') return null;
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    return JSON.parse(atob(padded));
+  } catch (_) {
+    return null;
+  }
+}
+
+// Detect password recovery across early URL capture, active URL hash/query, listener flag, and JWT amr claim
+function isRecoverySession(session) {
+  if (window.__fablabRecoveryDetected === true) {
+    return true;
+  }
+
+  const hash = window.location.hash || '';
+  const search = window.location.search || '';
+  if (hash.includes('type=recovery') || search.includes('type=recovery')) {
+    return true;
+  }
+
+  const payload = decodeJwtPayload(session?.access_token);
+  if (payload && Array.isArray(payload.amr)) {
+    return payload.amr.some(entry => entry && entry.method === 'recovery');
+  }
+
+  return false;
+}
+
 // Setup Supabase Auth State Change Listener (Detect PASSWORD_RECOVERY event)
 function setupSupabaseAuthListeners() {
   if (!window.supabaseClient) return;
 
   try {
-    window.supabaseClient.auth.onAuthStateChange(async (event, session) => {
+    window.supabaseClient.auth.onAuthStateChange(async (event) => {
       console.log('🔄 [FabLab Hub] Auth state changed:', event);
 
       if (event === 'PASSWORD_RECOVERY') {
         console.log('🔑 [FabLab Hub] PASSWORD_RECOVERY event received.');
-        const overlay = document.getElementById('login-overlay');
-        if (overlay) overlay.style.display = 'flex';
-        setAuthMode('reset');
+        window.__fablabRecoveryDetected = true;
+        openPasswordResetMode();
         showAuthAlert('Password recovery session verified. Please enter and confirm your new password below.', 'info');
+      } else if (event === 'SIGNED_OUT') {
+        window.__fablabRecoveryDetected = false;
       }
     });
   } catch (err) {
@@ -779,15 +931,16 @@ async function checkExistingAuthSession() {
     return;
   }
 
-  // Check if current URL contains password recovery hash/query
-  const hash = window.location.hash || '';
-  const search = window.location.search || '';
-  if (hash.includes('type=recovery') || search.includes('type=recovery')) {
-    console.log('🔑 [FabLab Hub] Recovery URL detected on page load.');
-    const overlay = document.getElementById('login-overlay');
-    if (overlay) overlay.style.display = 'flex';
-    setAuthMode('reset');
+  // If recovery was already captured before createClient() or in current URL, open reset mode immediately
+  if (isRecoverySession(null)) {
+    console.log('🔑 [FabLab Hub] Recovery URL/event detected on page load.');
+    window.__fablabRecoveryDetected = true;
+    openPasswordResetMode();
     showAuthAlert('Please enter and confirm your new password below.', 'info');
+    // Allow Supabase client to finish exchanging/restoring the recovery session in background
+    try {
+      await window.supabaseClient.auth.getSession();
+    } catch (_) {}
     return;
   }
 
@@ -796,6 +949,15 @@ async function checkExistingAuthSession() {
     if (error) {
       console.warn('[FabLab Hub] Session lookup error:', error.message);
       document.getElementById('login-overlay').style.display = 'flex';
+      return;
+    }
+
+    // Check session/JWT claims (handles PKCE ?code=... recovery and stripped hashes) BEFORE routing to dashboard
+    if (data?.session && isRecoverySession(data.session)) {
+      console.log('🔑 [FabLab Hub] Recovery session verified from session/JWT.');
+      window.__fablabRecoveryDetected = true;
+      openPasswordResetMode();
+      showAuthAlert('Password recovery session verified. Please enter and confirm your new password below.', 'info');
       return;
     }
 
@@ -850,7 +1012,7 @@ async function handleLoginSubmit(e) {
 
     try {
       const { data, error } = await window.supabaseClient.auth.resetPasswordForEmail(email, {
-        redirectTo: 'http://localhost:8080'
+        redirectTo: window.location.origin
       });
 
       if (error) {
@@ -898,21 +1060,27 @@ async function handleLoginSubmit(e) {
         return;
       }
 
-      showToast('Password updated successfully! You can now log in.');
-      showAuthAlert('Password updated successfully! Please log in with your new password.', 'success');
-
       if (newPasswordInput) newPasswordInput.value = '';
       if (confirmPasswordInput) confirmPasswordInput.value = '';
 
-      // Clean recovery token from URL to avoid re-triggering
+      // Clear recovery flag and clean recovery token/code from URL
+      window.__fablabRecoveryDetected = false;
+      state.isLoggedIn = false;
       if (window.history && window.history.replaceState) {
         window.history.replaceState(null, '', window.location.pathname);
       }
 
-      // Transition to login mode after 2 seconds
-      setTimeout(() => {
-        setAuthMode('login');
-      }, 2000);
+      // Sign out the temporary recovery session ONLY after password update succeeded
+      try {
+        await window.supabaseClient.auth.signOut();
+      } catch (signOutErr) {
+        console.warn('[FabLab Hub] Post-reset signOut warning:', signOutErr);
+      }
+
+      // Return to normal login screen and display clear confirmation
+      setAuthMode('login');
+      showAuthAlert('Password updated successfully! Please log in with your new password.', 'success');
+      showToast('Password updated successfully! You can now log in.');
     } catch (err) {
       console.error('[FabLab Hub] updateUser password exception:', err);
       showAuthAlert(err.message || 'An unexpected error occurred while updating password.', 'error');
@@ -1046,6 +1214,15 @@ async function handleLogout() {
   state.user = null;
   state.bookings = [];
   state.notifications = [];
+  state.searchQuery = '';
+  document.body.removeAttribute('data-role');
+  document.body.classList.remove('student-compact');
+  const facNav = document.getElementById('faculty-subnav');
+  if (facNav) {
+    facNav.style.display = 'none';
+    facNav.innerHTML = '';
+  }
+  toggleMobileSidebar(false);
   updateNotificationBadge();
 
   const overlay = document.getElementById('login-overlay');
@@ -1066,10 +1243,10 @@ function checkPermission(viewName) {
   }
 
   if (state.currentRole === 'student') {
-    const allowed = ['dashboard', 'machines', 'history'];
+    const allowed = ['dashboard', 'book', 'category', 'machine-detail', 'machines', 'history', 'profile', 'settings'];
     return allowed.includes(viewName);
   } else if (state.currentRole === 'faculty') {
-    const allowed = ['dashboard'];
+    const allowed = ['dashboard', 'monitor', 'clearance', 'attendance'];
     return allowed.includes(viewName);
   } else if (state.currentRole === 'staff') {
     const allowed = ['dashboard', 'machines', 'materials', 'repairs'];
@@ -1087,43 +1264,46 @@ function renderSidebar() {
   let html = '';
 
   if (state.currentRole === 'student') {
+    const activeBookingView = ['book', 'category', 'machine-detail', 'machines'].includes(state.currentView);
     html = `
-      <div class="menu-category">Student Portal</div>
       <a class="menu-item ${state.currentView === 'dashboard' ? 'active' : ''}" onclick="setView('dashboard')">
         <i data-lucide="layout-dashboard"></i> Overview
       </a>
-      <a class="menu-item ${state.user.isBlockedForMissed ? 'disabled' : ''}" onclick="${state.user.isBlockedForMissed ? "showToast('Booking locked due to missed slot. Waiting for Faculty approval.', 'error')" : 'openBookingWizard()'}">
-        <i data-lucide="plus-circle"></i> Book Machine
-      </a>
-      <a class="menu-item ${state.currentView === 'machines' ? 'active' : ''}" onclick="setView('machines')">
-        <i data-lucide="cpu"></i> Machine Status & Prices
+      <a class="menu-item ${activeBookingView ? 'active' : ''} ${state.user.isBlockedForMissed ? 'disabled' : ''}" onclick="${state.user.isBlockedForMissed ? "showToast('Booking locked due to missed slot. Waiting for Faculty approval.', 'error')" : "setView('book')"}">
+        <i data-lucide="cpu"></i> Book a Machine
       </a>
       <a class="menu-item ${state.currentView === 'history' ? 'active' : ''}" onclick="setView('history')">
-        <i data-lucide="clock"></i> Previous Bookings
+        <i data-lucide="clock"></i> My Bookings
+      </a>
+      <a class="menu-item ${state.currentView === 'profile' ? 'active' : ''}" onclick="setView('profile')">
+        <i data-lucide="user"></i> Student Profile
+      </a>
+      <a class="menu-item ${state.currentView === 'settings' ? 'active' : ''}" onclick="setView('settings')">
+        <i data-lucide="sliders-horizontal"></i> Account Settings
       </a>
     `;
   } else if (state.currentRole === 'faculty') {
-    const missedRequestsCount = state.bookings.filter(b => b.status === 'Missed Time Slot' && b.facultyApproval === 'Waiting for Approval').length;
-    html = `
-      <div class="menu-category">Faculty Clearance</div>
-      <a class="menu-item ${state.currentView === 'dashboard' ? 'active' : ''}" onclick="setView('dashboard')">
-        <i data-lucide="award"></i> Missed Booking Requests
-        ${missedRequestsCount > 0 ? `<span class="badge-count">${missedRequestsCount}</span>` : ''}
-      </a>
-    `;
+    if (typeof renderFacultySubnav === 'function') {
+      renderFacultySubnav();
+    }
+    html = '';
   } else if (state.currentRole === 'staff') {
     const pendingStaffCount = state.bookings.filter(b => b.status === 'Waiting for Staff Approval').length;
     html = `
-      <div class="menu-category">Staff Control Center</div>
+      <div class="menu-category">Operations Console</div>
       <a class="menu-item ${state.currentView === 'dashboard' ? 'active' : ''}" onclick="setView('dashboard')">
-        <i data-lucide="shield-check"></i> Master Bookings
+        <i data-lucide="layers"></i> Operations Queue
         ${pendingStaffCount > 0 ? `<span class="badge-count">${pendingStaffCount}</span>` : ''}
       </a>
       <a class="menu-item ${state.currentView === 'machines' ? 'active' : ''}" onclick="setView('machines')">
-        <i data-lucide="cpu"></i> Live Machine Controls
+        <i data-lucide="cpu"></i> Machine Fleet
       </a>
       <a class="menu-item ${state.currentView === 'materials' ? 'active' : ''}" onclick="setView('materials')">
-        <i data-lucide="box"></i> Materials Available
+        <i data-lucide="box"></i> Materials & Stock
+      </a>
+      <div class="menu-category">Account</div>
+      <a class="menu-item" onclick="openProfileModal()">
+        <i data-lucide="user"></i> Staff Profile
       </a>
     `;
   } else if (state.currentRole === 'admin') {
@@ -1156,6 +1336,7 @@ function setView(viewName) {
     return;
   }
   state.currentView = viewName;
+  toggleMobileSidebar(false);
   renderSidebar();
   renderView();
 }
@@ -1164,6 +1345,12 @@ function setView(viewName) {
 function renderView() {
   const content = document.getElementById('content-body');
   const title = document.getElementById('page-title');
+
+  const facNav = document.getElementById('faculty-subnav');
+  if (facNav && state.currentRole !== 'faculty') {
+    facNav.style.display = 'none';
+    facNav.innerHTML = '';
+  }
 
   if (state.currentRole === 'student') {
     renderStudentPortal(content, title);
@@ -1443,14 +1630,14 @@ function renderBookingTrackerCard(b) {
       </div>
 
       <div style="font-size: 13px; color: var(--text-muted); margin-bottom: 12px;">
-        Booking <strong>#${b.id}</strong> • Machine: <strong>${b.machineName}</strong> • Date: <strong>${b.date}</strong> (${b.timeSlot})
+        Booking <strong>#${escapeHtml(b.id)}</strong> • Machine: <strong>${escapeHtml(b.machineName)}</strong> • Date: <strong>${escapeHtml(b.date)}</strong> (${escapeHtml(b.timeSlot)})
       </div>
 
       ${stepsHtml}
 
       ${b.status === 'Approved' ? `
         <div style="text-align: right; margin-top: 10px;">
-          <button class="btn btn-primary btn-sm" onclick="showTokenModal('${b.id}')"><i data-lucide="qr-code"></i> View Access Token</button>
+          <button class="btn btn-primary btn-sm" onclick="showTokenModal('${escapeHtml(b.id)}')"><i data-lucide="qr-code"></i> View Access Token</button>
         </div>
       ` : ''}
     </div>
@@ -1566,27 +1753,35 @@ function renderFacultyPortal(content, title) {
 }
 
 function facultyClearanceAction(bookingId, action) {
+  if (state.currentRole !== 'faculty' && state.currentRole !== 'admin') {
+    showToast('Unauthorized: Only approved Faculty or Admins can review missed-booking clearances.', 'error');
+    return;
+  }
+
   const b = state.bookings.find(x => x.id === bookingId);
   if (b) {
     if (action === 'Approve') {
       b.facultyApproval = 'Faculty Approved';
       b.status = 'Cleared';
-      state.user.isBlockedForMissed = false; // Unlock student rebooking
-      showToast(`Approved ${b.studentName}'s missed booking request. Student can book again.`);
+      if (state.user && b.studentId === state.user.uuid) {
+        state.user.isBlockedForMissed = false;
+      }
+      showToast(`Approved ${b.studentName}'s missed booking clearance for this session.`);
     } else {
       b.facultyApproval = 'Faculty Rejected';
       b.status = 'Cancelled';
-      showToast(`Rejected ${b.studentName}'s missed booking request. Rebooking remains locked.`);
+      showToast(`Rejected ${b.studentName}'s missed booking request for this session.`);
     }
 
     state.notifications.unshift({
       id: Date.now(),
       title: `Faculty Clearance: ${action}`,
-      message: `Dr. Sarah Jenkins ${action.toLowerCase()}d your missed booking request.`,
+      message: `${state.user?.name || 'Faculty Advisor'} ${action.toLowerCase()}d clearance for ${b.id}.`,
       time: 'Just now',
       read: false
     });
-
+    updateNotificationBadge();
+    renderFacultySubnav();
     renderView();
   }
 }
@@ -1871,7 +2066,10 @@ async function staffAction(bookingId, action) {
   }
 
   const booking = state.bookings.find(b => b.id === bookingId || String(b.dbId) === String(bookingId));
-  const newStatus = action === 'Approve' ? 'approved' : 'cancelled';
+  let newStatus = 'cancelled';
+  if (action === 'Approve') newStatus = 'approved';
+  else if (action === 'Complete') newStatus = 'completed';
+
   const numId = booking?.dbId || parseInt(String(bookingId).replace(/\D/g, ''), 10);
 
   if (window.supabaseClient && numId) {
@@ -1894,12 +2092,20 @@ async function staffAction(bookingId, action) {
     if (action === 'Approve') {
       booking.staffApproval = 'Approved';
       booking.status = 'Approved';
+      booking.dbStatus = 'approved';
       booking.trackerStep = 4;
       booking.tokenNumber = `FL-TKN-${numId || Math.floor(1000 + Math.random() * 9000)}`;
       showToast(`Approved booking ${bookingId}. Token #${booking.tokenNumber} created.`);
+    } else if (action === 'Complete') {
+      booking.staffApproval = 'Approved';
+      booking.status = 'Completed';
+      booking.dbStatus = 'completed';
+      booking.trackerStep = 6;
+      showToast(`Marked booking ${bookingId} as Completed.`);
     } else {
       booking.staffApproval = 'Rejected';
       booking.status = 'Cancelled';
+      booking.dbStatus = 'cancelled';
       booking.tokenNumber = null; // Do NOT generate token on rejection
       showToast(`Rejected booking ${bookingId}. Request marked as Cancelled.`);
     }
@@ -1907,11 +2113,12 @@ async function staffAction(bookingId, action) {
     state.notifications.unshift({
       id: Date.now(),
       title: `Booking Update: ${bookingId}`,
-      message: `${state.user?.name || 'Staff Manager'} ${action.toLowerCase()}d your booking request.`,
+      message: `${state.user?.name || 'Staff Manager'} updated booking ${bookingId} to ${booking.status}.`,
       time: 'Just now',
       read: false
     });
-
+    updateNotificationBadge();
+    renderSidebar();
     renderView();
   }
 }
@@ -2131,13 +2338,13 @@ async function fetchSupabaseStudentBookings() {
       const linkedOrder = ordersByBookingId[String(b.id)];
       const orderItem = linkedOrder && linkedOrder.material_order_items && linkedOrder.material_order_items[0];
 
-      let dateStr = '2026-11-01';
+      let dateStr = formatLocalDateYMD(new Date());
       let timeSlotStr = '09:00 AM – 11:00 AM';
       if (b.start_time && b.end_time) {
         const sDate = new Date(b.start_time);
         const eDate = new Date(b.end_time);
         if (!isNaN(sDate.getTime()) && !isNaN(eDate.getTime())) {
-          dateStr = sDate.toISOString().split('T')[0];
+          dateStr = formatLocalDateYMD(sDate);
           function formatTime(d) {
             let h = d.getHours();
             const mins = String(d.getMinutes()).padStart(2, '0');
@@ -2151,9 +2358,36 @@ async function fetchSupabaseStudentBookings() {
       }
 
       const bookingCode = `BK-${b.id}`;
-      const isApproved = b.status === 'approved' || b.status === 'Approved';
-      const isMissed = b.status === 'missed' || b.status === 'Missed Time Slot';
-      const displayStatus = isApproved ? 'Approved' : (isMissed ? 'Missed Time Slot' : 'Waiting for Staff Approval');
+      const rawStatus = String(b.status || '').toLowerCase();
+      const isApproved = rawStatus === 'approved';
+      const isMissed = rawStatus === 'missed' || rawStatus === 'missed time slot';
+      const isCancelled = rawStatus === 'cancelled' || rawStatus === 'rejected';
+      const isCompleted = rawStatus === 'completed';
+
+      let displayStatus = 'Waiting for Staff Approval';
+      let staffApproval = 'Waiting for Approval';
+      let trackerStep = 2;
+
+      if (isApproved) {
+        displayStatus = 'Approved';
+        staffApproval = 'Approved';
+        trackerStep = 4;
+      } else if (isCompleted) {
+        displayStatus = 'Completed';
+        staffApproval = 'Approved';
+        trackerStep = 6;
+      } else if (isCancelled) {
+        displayStatus = 'Cancelled';
+        staffApproval = 'Rejected';
+        trackerStep = 2;
+      } else if (isMissed) {
+        displayStatus = 'Missed Time Slot';
+        staffApproval = 'Waiting for Approval';
+        trackerStep = -1;
+      }
+
+      const resolvedMaterial = linkedOrder ? resolveOrderedMaterialName(m, orderItem) : '—';
+      const parsedDetails = (b.booking_details && typeof b.booking_details === 'object') ? b.booking_details : null;
 
       return {
         id: bookingCode,
@@ -2162,25 +2396,26 @@ async function fetchSupabaseStudentBookings() {
         studentId: b.student_id,
         dept: state.user.dept,
         machineId: b.machine_id,
-        machineName: m.name || `Machine #${b.machine_id}`,
-        material: (m.materials && m.materials[0] ? m.materials[0].name : 'Standard Material'),
+        machineName: (parsedDetails && parsedDetails.machine_display_name) || (String(b.machine_id) === '3' ? 'Laser Cutter' : (String(b.machine_id) === '2' ? '3D Printer' : (String(b.machine_id) === '4' ? 'CNC Router' : (m.name || `Machine #${b.machine_id}`)))),
+        material: resolvedMaterial,
         materialCost: linkedOrder ? Number(linkedOrder.total_amount) : 0,
         orderId: linkedOrder ? linkedOrder.id : null,
         quantity: orderItem ? Number(orderItem.quantity) : null,
         unitPrice: orderItem ? Number(orderItem.unit_price) : null,
         facultyGuide: 'Dr. Sarah Jenkins',
         projectTitle: b.project_purpose || 'Fab Lab Project Prototyping',
+        bookingDetails: parsedDetails,
         date: dateStr,
         timeSlot: timeSlotStr,
         startTime: b.start_time,
         endTime: b.end_time,
-        isEmergency: false,
+        isEmergency: Boolean(parsedDetails && parsedDetails.is_emergency),
         facultyApproval: 'Not Required',
-        staffApproval: isApproved ? 'Approved' : 'Waiting for Approval',
+        staffApproval: staffApproval,
         status: displayStatus,
         dbStatus: b.status,
-        trackerStep: isApproved ? 3 : (isMissed ? -1 : 2),
-        tokenNumber: null,
+        trackerStep: trackerStep,
+        tokenNumber: isApproved || isCompleted ? `FL-TKN-${b.id}` : null,
         createdAt: b.created_at
       };
     });
@@ -2192,38 +2427,8 @@ async function fetchSupabaseStudentBookings() {
     state.user.isBlockedForMissed = hasMissedBooking;
     state.user.missedReason = hasMissedBooking ? 'Previous booking was missed' : '';
 
-    // Generate notifications strictly scoped to this authenticated student's bookings
-    const userNotifs = [];
-    mapped.forEach((b, idx) => {
-      if (b.status === 'Approved' || b.dbStatus === 'approved') {
-        userNotifs.push({
-          id: `notif-${b.dbId || idx}-app`,
-          title: 'Booking Approved',
-          message: `Your booking ${b.id} for ${b.machineName} was approved by Staff.`,
-          time: b.createdAt ? new Date(b.createdAt).toLocaleDateString() : 'Recent',
-          read: false
-        });
-      } else if (b.status === 'Waiting for Staff Approval' || b.dbStatus === 'pending') {
-        userNotifs.push({
-          id: `notif-${b.dbId || idx}-pen`,
-          title: 'Booking Submitted',
-          message: `Your booking ${b.id} for ${b.machineName} is pending staff approval.`,
-          time: b.createdAt ? new Date(b.createdAt).toLocaleDateString() : 'Recent',
-          read: false
-        });
-      } else if (b.status === 'Missed Time Slot' || b.dbStatus === 'missed') {
-        userNotifs.push({
-          id: `notif-${b.dbId || idx}-mis`,
-          title: 'Missed Booking Alert',
-          message: `You missed your booking ${b.id} for ${b.machineName}. Clearance required.`,
-          time: b.createdAt ? new Date(b.createdAt).toLocaleDateString() : 'Recent',
-          read: false
-        });
-      }
-    });
-
-    state.notifications = userNotifs;
-    updateNotificationBadge();
+    // Generate in-app notifications filtered by student preferences from live bookings
+    refreshStudentNotifications(mapped);
     renderView();
   } catch (err) {
     console.error('❌ [FabLab Hub] Error in fetchSupabaseStudentBookings:', err);
@@ -2268,13 +2473,13 @@ async function fetchSupabaseMasterBookings() {
       const linkedOrder = ordersByBookingId[String(b.id)];
       const orderItem = linkedOrder && linkedOrder.material_order_items && linkedOrder.material_order_items[0];
 
-      let dateStr = '2026-11-01';
+      let dateStr = formatLocalDateYMD(new Date());
       let timeSlotStr = '09:00 AM – 11:00 AM';
       if (b.start_time && b.end_time) {
         const sDate = new Date(b.start_time);
         const eDate = new Date(b.end_time);
         if (!isNaN(sDate.getTime()) && !isNaN(eDate.getTime())) {
-          dateStr = sDate.toISOString().split('T')[0];
+          dateStr = formatLocalDateYMD(sDate);
           function formatTime(d) {
             let h = d.getHours();
             const mins = String(d.getMinutes()).padStart(2, '0');
@@ -2314,27 +2519,31 @@ async function fetchSupabaseMasterBookings() {
         trackerStep = 6;
       }
 
+      const resolvedMaterial = resolveOrderedMaterialName(m, orderItem);
+      const parsedDetails = (b.booking_details && typeof b.booking_details === 'object') ? b.booking_details : null;
+
       return {
         id: bookingCode,
         dbId: b.id,
         studentName: `Student (${b.student_id ? b.student_id.slice(0, 8) : 'Member'})`,
         studentId: b.student_id,
-        dept: 'Engineering Lab Member',
+        dept: (parsedDetails && parsedDetails.department) || 'Engineering Lab Member',
         machineId: b.machine_id,
-        machineName: m.name || `Machine #${b.machine_id}`,
-        material: (m.materials && m.materials[0] ? m.materials[0].name : 'Standard Material'),
+        machineName: (parsedDetails && parsedDetails.machine_display_name) || m.name || `Machine #${b.machine_id}`,
+        material: resolvedMaterial,
         materialCost: linkedOrder ? Number(linkedOrder.total_amount) : 0,
         orderId: linkedOrder ? linkedOrder.id : null,
         quantity: orderItem ? Number(orderItem.quantity) : null,
         unitPrice: orderItem ? Number(orderItem.unit_price) : null,
         facultyGuide: 'Dr. Sarah Jenkins',
         projectTitle: b.project_purpose || 'Fab Lab Project Prototyping',
+        bookingDetails: parsedDetails,
         date: dateStr,
         timeSlot: timeSlotStr,
         startTime: b.start_time,
         endTime: b.end_time,
-        isEmergency: false,
-        facultyApproval: 'Not Required',
+        isEmergency: Boolean(parsedDetails && parsedDetails.is_emergency),
+        facultyApproval: isMissed ? 'Waiting for Approval' : 'Not Required',
         staffApproval: staffApproval,
         status: displayStatus,
         dbStatus: b.status,
@@ -3032,18 +3241,19 @@ async function submitBookingWizard() {
 function showTokenModal(bookingId) {
   const b = state.bookings.find(x => x.id === bookingId);
   if (!b || b.status !== 'Approved') {
-    showToast('No active access token available for rejected or cancelled bookings.', 'error');
+    showToast('No active access token available for pending, rejected, or cancelled bookings.', 'error');
     return;
   }
 
   const modal = document.getElementById('token-modal');
   const body = document.getElementById('token-card-body');
+  const tokenCode = b.tokenNumber || (b.dbId ? `FL-TKN-${b.dbId}` : 'FL-TKN-PENDING');
 
   body.innerHTML = `
     <div class="token-header">
       <div>
         <h3 style="color: white; font-size: 18px;">FabLab Access Token Pass</h3>
-        <p style="font-size: 11px; opacity: 0.7;">Token ID: ${b.tokenNumber || 'FL-TKN-OFFLINE'}</p>
+        <p style="font-size: 11px; opacity: 0.7;">Token ID: ${escapeHtml(tokenCode)}</p>
       </div>
       <button class="btn btn-outline btn-sm" style="color: white; border-color: rgba(255,255,255,0.3);" onclick="closeTokenModal()">
         <i data-lucide="x"></i>
@@ -3071,9 +3281,10 @@ function showTokenModal(bookingId) {
         </svg>
       </div>
       <div>
-        <h4 style="color: white; font-size: 16px;">${b.studentName}</h4>
-        <p style="font-size: 12px; opacity: 0.8; margin-top: 2px;">${b.machineName}</p>
-        <p style="font-size: 11px; opacity: 0.7; margin-top: 4px;">Slot: ${b.date} • ${b.timeSlot}</p>
+        <h4 style="color: white; font-size: 16px;">${escapeHtml(b.studentName)}</h4>
+        <p style="font-size: 12px; opacity: 0.85; margin-top: 2px;">${escapeHtml(b.machineName)}</p>
+        <p style="font-size: 11px; opacity: 0.75; margin-top: 4px;">Slot: ${escapeHtml(b.date)} • ${escapeHtml(b.timeSlot)}</p>
+        <p style="font-size: 11px; opacity: 0.75; margin-top: 2px;">Material: ${escapeHtml(b.material)}${b.quantity ? ` (${b.quantity})` : ''}</p>
         <span class="badge badge-approved" style="margin-top: 8px;">VERIFIED ACCESS TOKEN</span>
       </div>
     </div>
@@ -3319,9 +3530,98 @@ async function handlePasswordChange(e) {
 /* ==========================================================================
    NOTIFICATIONS & MESSAGES HELPERS
    ========================================================================== */
+function refreshStudentNotifications(bookingsList = state.bookings) {
+  if (state.currentRole !== 'student') return;
+  const prefs = state.studentSettings || {
+    requestUpdates: true,
+    approvalUpdates: true,
+    upcomingReminders: true
+  };
+
+  const userNotifs = [];
+  const nowMs = Date.now();
+
+  (bookingsList || []).forEach((b, idx) => {
+    const dbStatus = String(b.dbStatus || '').toLowerCase();
+    const status = String(b.status || '');
+    const timeLabel = b.createdAt ? new Date(b.createdAt).toLocaleDateString() : 'Recent';
+
+    if (prefs.upcomingReminders && (status === 'Approved' || dbStatus === 'approved') && b.startTime) {
+      const startMs = new Date(b.startTime).getTime();
+      if (!Number.isNaN(startMs) && startMs > nowMs) {
+        userNotifs.push({
+          id: `notif-${b.dbId || idx}-rem`,
+          title: 'Upcoming Booking Reminder',
+          message: `${b.machineName} reserved for ${b.date} (${b.timeSlot}).`,
+          time: b.date || timeLabel,
+          read: false
+        });
+      }
+    }
+
+    if (prefs.approvalUpdates) {
+      if (status === 'Approved' || dbStatus === 'approved') {
+        userNotifs.push({
+          id: `notif-${b.dbId || idx}-app`,
+          title: 'Booking Approved',
+          message: `Your booking ${b.id} for ${b.machineName} was approved by Staff.`,
+          time: timeLabel,
+          read: false
+        });
+      } else if (status === 'Rejected' || dbStatus === 'rejected') {
+        userNotifs.push({
+          id: `notif-${b.dbId || idx}-rej`,
+          title: 'Booking Rejected',
+          message: `Your booking ${b.id} for ${b.machineName} was rejected by Staff.`,
+          time: timeLabel,
+          read: false
+        });
+      } else if (status === 'Cancelled' || dbStatus === 'cancelled') {
+        userNotifs.push({
+          id: `notif-${b.dbId || idx}-can`,
+          title: 'Booking Cancelled',
+          message: `Your booking ${b.id} for ${b.machineName} was cancelled.`,
+          time: timeLabel,
+          read: false
+        });
+      }
+    }
+
+    if (prefs.requestUpdates) {
+      if (status === 'Waiting for Staff Approval' || dbStatus === 'pending') {
+        userNotifs.push({
+          id: `notif-${b.dbId || idx}-pen`,
+          title: 'Booking Submitted',
+          message: `Your booking ${b.id} for ${b.machineName} is pending staff approval.`,
+          time: timeLabel,
+          read: false
+        });
+      } else if (status === 'Missed Time Slot' || dbStatus === 'missed') {
+        userNotifs.push({
+          id: `notif-${b.dbId || idx}-mis`,
+          title: 'Missed Booking Alert',
+          message: `You missed your booking ${b.id} for ${b.machineName}. Clearance required.`,
+          time: timeLabel,
+          read: false
+        });
+      }
+    }
+  });
+
+  state.notifications = userNotifs;
+  updateNotificationBadge();
+}
+
 function updateNotificationBadge() {
   const dot = document.getElementById('notif-dot');
   if (!dot) return;
+  if (state.currentRole === 'student' && state.studentSettings) {
+    const s = state.studentSettings;
+    if (!s.requestUpdates && !s.approvalUpdates && !s.upcomingReminders) {
+      dot.style.display = 'none';
+      return;
+    }
+  }
   const unreadCount = (state.notifications || []).filter(n => !n.read).length;
   dot.style.display = unreadCount > 0 ? 'block' : 'none';
 }
@@ -3368,9 +3668,6 @@ function showToast(msg, type = 'info') {
 }
 
 function handleGlobalSearch(event) {
-  const query = event.target.value.toLowerCase();
-  if (query.trim() === '') {
-    renderView();
-    return;
-  }
+  state.searchQuery = (event.target.value || '').trim().toLowerCase();
+  renderView();
 }
